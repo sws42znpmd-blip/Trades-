@@ -1,0 +1,202 @@
+import requests
+import pandas as pd
+import numpy as np
+import time
+
+# =========================
+# CONFIG (OANDA PRACTICE)
+# =========================
+
+OANDA_URL = "https://api-fxpractice.oanda.com"
+API_KEY = "YOUR_KEY"
+
+SYMBOL = "EUR_USD"
+BALANCE = 10000
+RISK = 0.01
+
+# =========================
+# DATA
+# =========================
+
+def get_data():
+
+    url = f"{OANDA_URL}/v3/instruments/{SYMBOL}/candles"
+
+    r = requests.get(
+        url,
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        params={"granularity": "H1", "count": 500, "price": "M"}
+    )
+
+    candles = r.json()["candles"]
+
+    df = pd.DataFrame([{
+        "open": float(c["mid"]["o"]),
+        "high": float(c["mid"]["h"]),
+        "low": float(c["mid"]["l"]),
+        "close": float(c["mid"]["c"])
+    } for c in candles])
+
+    return df
+
+
+# =========================
+# INDICATORS
+# =========================
+
+def add_indicators(df):
+
+    df["ema20"] = df["close"].ewm(20).mean()
+    df["sma50"] = df["close"].rolling(50).mean()
+
+    df["atr"] = (df["high"] - df["low"]).rolling(14).mean()
+
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = -delta.clip(upper=0).rolling(14).mean()
+
+    rs = gain / loss
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    return df
+
+
+# =========================
+# REGIME FILTER
+# =========================
+
+def add_regime(df):
+
+    df["trend"] = abs(df["ema20"] - df["sma50"]) / df["close"]
+    df["vol"] = df["atr"] / df["close"]
+
+    regimes = []
+
+    for i in range(len(df)):
+
+        if df["vol"].iloc[i] > 0.008:
+            regimes.append("HIGH_VOL")
+
+        elif df["trend"].iloc[i] > 0.002:
+            regimes.append("TREND")
+
+        else:
+            regimes.append("RANGE")
+
+    df["regime"] = regimes
+
+    return df
+
+
+# =========================
+# STRATEGY
+# =========================
+
+def signal(row, rsi_low, rsi_high):
+
+    if row["regime"] == "HIGH_VOL":
+        return None
+
+    bullish = row["ema20"] > row["sma50"]
+    bearish = row["ema20"] < row["sma50"]
+
+    if bullish and row["rsi"] < rsi_low:
+        return "BUY"
+
+    if bearish and row["rsi"] > rsi_high:
+        return "SELL"
+
+    return None
+
+
+# =========================
+# SIMPLE BACKTEST CORE
+# =========================
+
+def run_backtest(df, rsi_low, rsi_high):
+
+    balance = BALANCE
+    trades = []
+
+    for i in range(50, len(df)):
+
+        row = df.iloc[i]
+
+        sig = signal(row, rsi_low, rsi_high)
+
+        if sig:
+
+            pnl = row["atr"] * (1 if sig == "BUY" else -1)
+
+            balance += pnl
+            trades.append(pnl)
+
+    return balance, trades
+
+
+# =========================
+# WALK-FORWARD OPTIMISER (SIMPLE)
+# =========================
+
+def optimize(df):
+
+    split = int(len(df) * 0.7)
+
+    train = df[:split]
+
+    param_grid = [
+        (30, 70),
+        (35, 65),
+        (40, 60)
+    ]
+
+    best_params = None
+    best_score = -999
+
+    for rsi_low, rsi_high in param_grid:
+
+        score, _ = run_backtest(train, rsi_low, rsi_high)
+
+        if score > best_score:
+            best_score = score
+            best_params = (rsi_low, rsi_high)
+
+    return best_params
+
+
+# =========================
+# LIVE SIM LOOP (TEST MODE)
+# =========================
+
+def run():
+
+    df = get_data()
+    df = add_indicators(df)
+    df = add_regime(df)
+
+    rsi_low, rsi_high = optimize(df)
+
+    print("OPTIMAL PARAMS:", rsi_low, rsi_high)
+
+    balance = BALANCE
+    trades = []
+
+    for i in range(50, len(df)):
+
+        row = df.iloc[i]
+
+        sig = signal(row, rsi_low, rsi_high)
+
+        if sig:
+
+            pnl = row["atr"] * (1 if sig == "BUY" else -1)
+
+            balance += pnl
+            trades.append(pnl)
+
+    print("FINAL BALANCE:", balance)
+    print("TRADES:", len(trades))
+    print("WIN RATE:", (np.array(trades) > 0).mean() if trades else 0)
+
+
+run()
